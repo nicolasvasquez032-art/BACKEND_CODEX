@@ -27,6 +27,7 @@ def mock_db_with_user():
     user_model.password_hash = hashed
     user_model.role = UserRole.CANDIDATE
     user_model.is_premium = False
+    user_model.premium_expires_at = None
     user_model.created_at = datetime.now(UTC)
 
     mock_result = MagicMock()

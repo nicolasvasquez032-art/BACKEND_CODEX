@@ -247,6 +247,7 @@ async def listar_postulaciones_candidato(
         postulaciones = await use_case.execute(
             ListarPostulacionesCandidatoQuery(
                 candidato_id=target_profile_id,
+                candidato_user_id=profile.user_id if profile else None,
                 requesting_user_id=current_user.id,
                 requesting_user_role=current_user.role.value,
             )

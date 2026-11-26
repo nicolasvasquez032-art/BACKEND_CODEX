@@ -185,10 +185,12 @@ async def test_postularse_y_gestionar_postulaciones():
 
     # Listar postulaciones
     listar_candidato = ListarPostulacionesCandidatoUseCase(postulacion_repo)
+    user_id = uuid4()
     mis_postulaciones = await listar_candidato.execute(
         ListarPostulacionesCandidatoQuery(
             candidato_id=candidato_id,
-            requesting_user_id=candidato_id,
+            candidato_user_id=user_id,
+            requesting_user_id=user_id,
             requesting_user_role="candidate",
         )
     )

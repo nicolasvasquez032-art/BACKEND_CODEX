@@ -94,9 +94,11 @@ async def test_crear_preferencia_pro_error():
 
 
 @pytest.mark.asyncio
-async def test_mercadopago_webhook_approved_flow():
+@pytest.mark.parametrize("commit_fails", [False, True])
+async def test_mercadopago_webhook_approved_flow(commit_fails):
     mock_request = MagicMock()
     empresa_id = uuid.uuid4()
+    approved_at = datetime(2026, 11, 26, tzinfo=UTC)
     mock_request.json = AsyncMock(
         return_value={"action": "payment.created", "data": {"id": "pay_999"}}
     )
@@ -104,20 +106,38 @@ async def test_mercadopago_webhook_approved_flow():
     mock_request.query_params = {}
 
     mock_db = AsyncMock()
+    if commit_fails:
+        mock_db.commit.side_effect = RuntimeError("Base de datos no disponible")
     mock_sdk = MagicMock()
     mock_sdk.payment().get.return_value = {
-        "response": {"status": "approved", "external_reference": str(empresa_id)}
+        "status": 200,
+        "response": {
+            "status": "approved",
+            "external_reference": str(empresa_id),
+            "date_approved": approved_at.isoformat(),
+            "transaction_amount": 49.0,
+            "currency_id": "USD",
+        },
     }
 
-    with patch("infrastructure.api.routers.pagos._get_mp_sdk", return_value=mock_sdk), \
-         patch("infrastructure.api.routers.pagos.SqlAlchemyUserRepository") as mock_repo_cls:
+    with (
+        patch.object(settings, "environment", "testing"),
+        patch.object(settings, "mp_webhook_secret", ""),
+        patch("infrastructure.api.routers.pagos._get_mp_sdk", return_value=mock_sdk),
+        patch("infrastructure.api.routers.pagos.SqlAlchemyUserRepository") as mock_repo_cls,
+    ):
         mock_repo = AsyncMock()
         mock_repo_cls.return_value = mock_repo
-        res = await mercadopago_webhook(request=mock_request, db=mock_db)
-
-        assert res["status"] == "ok"
-        mock_repo.mark_user_as_premium.assert_called_once_with(empresa_id)
-        mock_db.commit.assert_called_once()
+        if commit_fails:
+            with pytest.raises(HTTPException) as exc_info:
+                await mercadopago_webhook(request=mock_request, db=mock_db)
+            assert exc_info.value.status_code == 503
+            mock_db.rollback.assert_awaited_once()
+        else:
+            res = await mercadopago_webhook(request=mock_request, db=mock_db)
+            assert res == {"status": "ok"}
+        mock_repo.record_pro_payment.assert_awaited_once_with(empresa_id, "pay_999", approved_at)
+        mock_db.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio

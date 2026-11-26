@@ -20,6 +20,8 @@ The domain and application layers must not import FastAPI, SQLAlchemy, pgvector,
 ## Local Development
 
 ```bash
+docker compose up -d --wait postgres
+docker compose run --build --rm --no-deps backend alembic upgrade head
 docker compose up --build
 ```
 
@@ -31,6 +33,11 @@ ML service:
 
 - `http://localhost:8001/docs`
 
+Para habilitar cobros PRO en producción, configura `MP_ACCESS_TOKEN` y
+`MP_WEBHOOK_SECRET` en el entorno del backend y registra `/pagos/webhook` en
+Mercado Pago. Los pagos nuevos activan un mes calendario. El acceso PRO
+preexistente se conserva cuando no hay un historial de pagos con vencimiento.
+
 ## Flujo de Trabajo (Git Flow)
 
 Este proyecto utiliza una estrategia de 3 ramas para asegurar la calidad del código:
@@ -40,7 +47,7 @@ Este proyecto utiliza una estrategia de 3 ramas para asegurar la calidad del có
 
 ## CI/CD y Despliegue en AWS EC2
 
-El pipeline en `.github/workflows/deploy.yml` compila y despliega automáticamente:
+El pipeline en `.github/workflows/deploy.yml` ejecuta pruebas en `desarrollo` y `main`. Los pushes a `main` también compilan y despliegan:
 - **`talentmatch-backend`** (Puerto 8000)
 - **`talentmatch-ml-service`** (Puerto 8001)
 

@@ -27,15 +27,14 @@ jobs:
 
       - name: Start PostgreSQL (for Integration Tests)
         run: |
-          docker compose up -d postgres
-          sleep 8
+          docker compose up -d --wait postgres
 
-      - name: Initialize Database Models
+      - name: Apply Database Migrations
         env:
           DATABASE_URL: postgresql+asyncpg://talentmatch:talentmatch@localhost:5432/talentmatch
         run: |
           cd backend
-          python init_db.py
+          python -m alembic upgrade head
 
       - name: Run Unit & Integration Tests (Gate for Factor V)
         env:
@@ -45,6 +44,7 @@ jobs:
           python -m pytest
 
   build-and-push:
+    if: github.ref == 'refs/heads/main'
     needs: run-tests
     runs-on: ubuntu-latest
     steps:
@@ -82,6 +82,8 @@ jobs:
           docker push "${DOCKER_USER}/talentmatch-ml-service:latest"
 
   deploy-to-ec2:
+    concurrency:
+      group: talentmatch-production
     needs: build-and-push
     runs-on: ubuntu-latest
     steps:
@@ -102,90 +104,95 @@ jobs:
           AWS_USER: ${{ secrets.AWS_USERNAME }}
           AWS_HOST: ${{ secrets.AWS_HOST }}
         run: |
-          ssh -o StrictHostKeyChecking=no -i ~/.ssh/key.pem "${AWS_USER}@${AWS_HOST}" << EOF
-            # 0. Instalar Docker automáticamente si no existe en el servidor
-            if ! command -v docker &> /dev/null; then
-                echo "Instalando Docker en el servidor EC2..."
-                curl -fsSL https://get.docker.com -o get-docker.sh
-                sudo sh get-docker.sh
-            fi
-            
-            # 0.5 Limpiar espacio en el servidor Ubuntu (Cachés, logs antiguos)
-            sudo apt-get clean
-            sudo journalctl --vacuum-time=1h || true
-            sudo rm -rf /var/log/journal/* || true
-            sudo rm -rf /var/log/syslog* || true
-            rm -rf ~/.cache/pip || true
-            
-            sudo systemctl restart docker || true
-            
-            # 1. Limpiar imágenes huérfanas sin borrar volúmenes persistentes de BD
-            sudo docker image prune -af
-            
-            # 2. Descargar el release inmutable correspondiente a este commit (Factor V)
-            sudo docker pull \${DOCKER_USER}/talentmatch-ml-service:\${RELEASE_TAG}
-            sudo docker pull \${DOCKER_USER}/talentmatch-backend:\${RELEASE_TAG}
-            
-            # 3. Asegurarse de que exista el archivo .env
-            cd ~/BACKEND_CODEX/backend || mkdir -p ~/BACKEND_CODEX/backend
-            touch .env
-            
-            # 4. Factor XII: Migraciones de BD como proceso one-off con la imagen del release
-            sudo docker run --rm --network host --env-file .env \${DOCKER_USER}/talentmatch-backend:\${RELEASE_TAG} alembic upgrade head
-            
-            # 5. Desplegar Microservicio de Machine Learning (Puerto 8001)
-            sudo docker stop talentmatch-ml-service-prod || true
-            sudo docker rm talentmatch-ml-service-prod || true
-            sudo fuser -k 8001/tcp || true
-            sudo docker run -d \
-              --name talentmatch-ml-service-prod \
-              --restart unless-stopped \
-              --network host \
-              --env-file .env \
-              -e PORT="8001" \
-              -e WORKERS="2" \
-              --log-driver json-file \
-              --log-opt max-size=10m \
-              --log-opt max-file=3 \
-              \${DOCKER_USER}/talentmatch-ml-service:\${RELEASE_TAG}
+          ssh -i ~/.ssh/key.pem "${AWS_USER}@${AWS_HOST}" bash -s -- "$DOCKER_USER" "$RELEASE_TAG" <<'REMOTE'
+          set -Eeuo pipefail
 
-            # 5.5 Desplegar Redis (Caché en Memoria y Broker Pub/Sub)
-            if [ ! "\$(sudo docker ps -q -f name=talentmatch-redis)" ]; then
-                sudo docker stop talentmatch-redis || true
-                sudo docker rm talentmatch-redis || true
-                sudo docker run -d \
-                  --name talentmatch-redis \
-                  --restart unless-stopped \
-                  --network host \
-                  redis:7-alpine redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
-            fi
+          docker_user=$1
+          release_tag=$2
+          backend_image="$docker_user/talentmatch-backend:$release_tag"
+          ml_image="$docker_user/talentmatch-ml-service:$release_tag"
+          cd "$HOME/BACKEND_CODEX/backend"
+          test -s .env
 
-            # 6. Desplegar API Backend Principal (Puerto 8000)
-            sudo docker stop talentmatch-backend-prod || true
-            sudo docker rm talentmatch-backend-prod || true
-            sudo fuser -k 8000/tcp || true
-            sudo docker run -d \
-              --name talentmatch-backend-prod \
-              --restart unless-stopped \
-              --network host \
-              --env-file .env \
-              -e ENVIRONMENT="production" \
-              -e CORS_ORIGINS="*" \
-              -e ML_SERVICE_URL="http://localhost:8001" \
-              -e REDIS_URL="redis://localhost:6379/0" \
-              -e PORT="8000" \
-              -e WORKERS="2" \
-              --log-driver json-file \
-              --log-opt max-size=10m \
-              --log-opt max-file=3 \
-              \${DOCKER_USER}/talentmatch-backend:\${RELEASE_TAG}
+          sudo docker pull "$ml_image"
+          sudo docker pull "$backend_image"
+          sudo docker run --rm --network host --env-file .env "$backend_image" alembic upgrade head
 
-            # 7. Configurar cronjob de respaldo diario de PostgreSQL a las 02:00 AM
-            if [ -f ~/BACKEND_CODEX/scripts/backup_db.sh ]; then
-                chmod +x ~/BACKEND_CODEX/scripts/backup_db.sh
-                mkdir -p ~/backups
-                CRON_CMD="0 2 * * * /bin/bash \\\$HOME/BACKEND_CODEX/scripts/backup_db.sh >> \\\$HOME/backups/talentmatch_backup.log 2>&1"
-                (crontab -l 2>/dev/null | grep -Fv "backup_db.sh" ; echo "\\\$CRON_CMD") | crontab -
-                echo "Cronjob de respaldo diario configurado exitosamente."
+          if sudo docker container inspect talentmatch-redis >/dev/null 2>&1; then
+            sudo docker start talentmatch-redis >/dev/null
+          else
+            sudo docker run -d --name talentmatch-redis --restart unless-stopped --network host \
+              redis:7-alpine redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+          fi
+
+          replaced=()
+          rollback() {
+            status=$?
+            trap - EXIT
+            if (( status != 0 )); then
+              for name in "${replaced[@]}"; do
+                sudo docker rm -f "$name" >/dev/null 2>&1 || true
+                if sudo docker container inspect "$name-previous" >/dev/null 2>&1; then
+                  sudo docker rename "$name-previous" "$name"
+                  sudo docker start "$name"
+                fi
+              done
             fi
-          EOF
+            exit "$status"
+          }
+          trap rollback EXIT
+
+          preserve_previous() {
+            local name=$1
+            if sudo docker container inspect "$name" >/dev/null 2>&1; then
+              sudo docker rename "$name" "$name-previous"
+              replaced+=("$name")
+              sudo docker stop "$name-previous"
+            else
+              replaced+=("$name")
+            fi
+          }
+
+          wait_for_health() {
+            local name=$1 port=$2
+            for (( attempt=0; attempt<36; attempt++ )); do
+              if [[ "$(sudo docker inspect -f '{{.State.Running}}' "$name")" == true ]] &&
+                curl --fail --silent --max-time 3 "http://127.0.0.1:$port/health" >/dev/null; then
+                return 0
+              fi
+              sleep 5
+            done
+            sudo docker logs --tail 50 "$name"
+            return 1
+          }
+
+          preserve_previous talentmatch-ml-service-prod
+          sudo docker run -d --name talentmatch-ml-service-prod --restart unless-stopped \
+            --network host --env-file .env -e PORT=8001 -e WORKERS=2 \
+            --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 "$ml_image"
+          wait_for_health talentmatch-ml-service-prod 8001
+
+          preserve_previous talentmatch-backend-prod
+          sudo docker run -d --name talentmatch-backend-prod --restart unless-stopped \
+            --network host --env-file .env -e ENVIRONMENT=production -e CORS_ORIGINS='*' \
+            -e ML_SERVICE_URL=http://localhost:8001 -e REDIS_URL=redis://localhost:6379/0 \
+            -e PORT=8000 -e WORKERS=2 \
+            --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 "$backend_image"
+          wait_for_health talentmatch-backend-prod 8000
+          trap - EXIT
+
+          for name in "${replaced[@]}"; do
+            if sudo docker container inspect "$name-previous" >/dev/null 2>&1; then
+              sudo docker rm "$name-previous"
+            fi
+          done
+
+          if [[ -f "$HOME/BACKEND_CODEX/scripts/backup_db.sh" ]]; then
+            mkdir -p "$HOME/backups"
+            current_cron=$(crontab -l 2>/dev/null || true)
+            {
+              printf '%s\n' "$current_cron" | sed '/backup_db\.sh/d'
+              printf '%s\n' '0 2 * * * /bin/bash "$HOME/BACKEND_CODEX/scripts/backup_db.sh" >> "$HOME/backups/talentmatch_backup.log" 2>&1'
+            } | crontab -
+          fi
+          REMOTE

@@ -19,4 +19,5 @@ class User:
     created_at: datetime
     is_premium: bool = False
     nombre: str | None = None
+    premium_expires_at: datetime | None = None
 

@@ -8,7 +8,7 @@ Create Date: 2026-09-12
 from __future__ import annotations
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, ENUM
 
 from alembic import op
 
@@ -47,7 +47,7 @@ def upgrade() -> None:
         sa.Column("ubicacion", sa.String(180), nullable=False),
         sa.Column(
             "estado",
-            sa.Enum("activa", "pausada", "cerrada", name="vacante_estado", create_type=False),
+            ENUM("activa", "pausada", "cerrada", name="vacante_estado", create_type=False),
             nullable=False,
             server_default="activa",
         ),
@@ -83,7 +83,7 @@ def upgrade() -> None:
         ),
         sa.Column(
             "estado",
-            sa.Enum(
+            ENUM(
                 "postulado", "entrevista", "rechazado", "contratado",
                 name="postulacion_estado",
                 create_type=False,

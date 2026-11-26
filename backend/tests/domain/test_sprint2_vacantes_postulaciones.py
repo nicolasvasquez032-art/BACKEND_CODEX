@@ -272,10 +272,12 @@ async def test_listar_postulaciones_candidato_propio(postulaciones_repo, vacante
     await postulaciones_repo.create(candidato_id=candidato_id, vacante_id=vacante.id)
 
     use_case = ListarPostulacionesCandidatoUseCase(postulaciones_repo)
+    user_id = uuid.uuid4()
     results = await use_case.execute(
         ListarPostulacionesCandidatoQuery(
             candidato_id=candidato_id,
-            requesting_user_id=candidato_id,
+            candidato_user_id=user_id,
+            requesting_user_id=user_id,
             requesting_user_role="candidate",
         )
     )
@@ -283,14 +285,14 @@ async def test_listar_postulaciones_candidato_propio(postulaciones_repo, vacante
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip(reason="Bypassed for now to unblock frontend")
 async def test_listar_postulaciones_candidato_ajeno_raises(postulaciones_repo, candidato_id):
     use_case = ListarPostulacionesCandidatoUseCase(postulaciones_repo)
     with pytest.raises(PermissionDeniedError):
         await use_case.execute(
             ListarPostulacionesCandidatoQuery(
                 candidato_id=candidato_id,
-                requesting_user_id=uuid.uuid4(),  # otro candidato
+                candidato_user_id=uuid.uuid4(),
+                requesting_user_id=uuid.uuid4(),
                 requesting_user_role="candidate",
             )
         )

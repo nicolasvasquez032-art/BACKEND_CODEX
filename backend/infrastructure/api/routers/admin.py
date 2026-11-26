@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,7 @@ from application.use_cases.get_admin_metrics import (
 from application.use_cases.moderar_vacante import ModerarVacanteUseCase
 from domain.entities.user import UserRole
 from domain.entities.vacante import VacanteEstado
+from infrastructure.adapters.cache.redis_cache_service import RedisCacheService
 from infrastructure.adapters.persistence.admin_metrics_repository import (
     SqlAlchemyAdminMetricasRepository,
 )
@@ -23,6 +24,7 @@ from infrastructure.adapters.persistence.vacante_repository import (
 )
 from infrastructure.api.dependencies import require_role
 from infrastructure.api.schemas.vacantes import VacanteResponse
+from infrastructure.api.routers.vacantes import _to_response
 
 router = APIRouter(
     prefix="/admin", 
@@ -75,6 +77,19 @@ async def get_efectividad_recomendacion(
     return {"efectividad_porcentaje": porcentaje}
 
 
+@router.get("/vacantes", response_model=list[VacanteResponse])
+async def listar_vacantes_para_moderacion(
+    request: Request,
+    estado: VacanteEstado | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    session: AsyncSession = Depends(get_session),
+) -> list[VacanteResponse]:
+    repo = SqlAlchemyVacanteRepository(session)
+    vacantes = await repo.list_for_moderation(estado, offset, limit)
+    return [_to_response(vacante, lang=request.headers.get("accept-language")) for vacante in vacantes]
+
+
 class ModerarVacanteRequest(BaseModel):
     estado: VacanteEstado
 
@@ -83,8 +98,9 @@ class ModerarVacanteRequest(BaseModel):
 async def moderar_vacante(
     vacante_id: UUID,
     request: ModerarVacanteRequest,
+    http_request: Request,
     session: AsyncSession = Depends(get_session),
-) -> Any:
+) -> VacanteResponse:
     vacantes_repo = SqlAlchemyVacanteRepository(session)
     use_case = ModerarVacanteUseCase(vacantes_repo)
     
@@ -93,19 +109,6 @@ async def moderar_vacante(
         await session.commit()
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    
-    return {
-        "id": vacante.id,
-        "empresa_id": vacante.empresa_id,
-        "titulo": vacante.titulo,
-        "descripcion": vacante.descripcion,
-        "requisitos": vacante.requisitos,
-        "ubicacion": vacante.ubicacion,
-        "categoria": vacante.categoria,
-        "estado": vacante.estado,
-        "salario_min": vacante.salario_min,
-        "salario_max": vacante.salario_max,
-        "latitud": vacante.latitud,
-        "longitud": vacante.longitud,
-        "creado_en": vacante.creado_en,
-    }
+
+    await RedisCacheService.get_instance().invalidate_vacantes_cache()
+    return _to_response(vacante, lang=http_request.headers.get("accept-language"))

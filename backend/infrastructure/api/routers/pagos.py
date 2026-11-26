@@ -1,12 +1,16 @@
 import hashlib
 import hmac
+from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 import mercadopago
+from mercadopago.config import RequestOptions
 from fastapi import APIRouter, Depends, HTTPException, Request
 from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
 
 from infrastructure.adapters.persistence.database import get_session
 from infrastructure.adapters.persistence.user_repository import SqlAlchemyUserRepository
@@ -15,6 +19,8 @@ from domain.entities.user import User, UserRole
 from infrastructure.config import settings
 
 router = APIRouter(prefix="/pagos", tags=["pagos"])
+PRO_PRICE = Decimal("49.00")
+PRO_CURRENCY = "USD"
 
 
 def verify_mp_signature(
@@ -59,12 +65,22 @@ def _get_mp_sdk() -> mercadopago.SDK:
             status_code=503,
             detail="El servicio de pagos no está configurado. Contacta al administrador.",
         )
-    return mercadopago.SDK(settings.mp_access_token)
+    return mercadopago.SDK(settings.mp_access_token, request_options=RequestOptions(connection_timeout=8.0))
 
 
 class PlanProRequest(BaseModel):
     empresa_id: str
     email: str
+
+
+@router.get("/pro")
+async def consultar_estado_pro(
+    current_user: User = Depends(require_role(UserRole.COMPANY)),
+) -> dict[str, bool | datetime | None]:
+    return {
+        "is_premium": current_user.is_premium,
+        "premium_expires_at": current_user.premium_expires_at,
+    }
 
 
 @router.post("/crear-preferencia-pro")
@@ -76,6 +92,8 @@ async def crear_preferencia_pro(
 
     Retorna el init_point (URL) a la que el Frontend redirigirá al usuario.
     """
+    if settings.environment.lower() == "production" and not settings.mp_webhook_secret:
+        raise HTTPException(status_code=503, detail="Firma de pagos sin configurar")
     sdk = _get_mp_sdk()
 
     # Garantizar que la empresa solo pueda generar preferencias para su propia cuenta
@@ -88,8 +106,8 @@ async def crear_preferencia_pro(
             {
                 "title": "Suscripción TalentMatch PRO (1 mes)",
                 "quantity": 1,
-                "unit_price": 49.00,
-                "currency_id": "USD",
+                "unit_price": float(PRO_PRICE),
+                "currency_id": PRO_CURRENCY,
             }
         ],
         "payer": {
@@ -105,7 +123,7 @@ async def crear_preferencia_pro(
     }
 
     try:
-        preference_response = sdk.preference().create(preference_data)
+        preference_response = await run_in_threadpool(sdk.preference().create, preference_data)
         preference = preference_response["response"]
 
         return {
@@ -125,54 +143,68 @@ async def mercadopago_webhook(
     request: Request,
     db: AsyncSession = Depends(get_session),
 ):
-    """Webhook para recibir las notificaciones de pagos exitosos de Mercado Pago.
-
-    Valida firma criptográfica HMAC-SHA256 (x-signature) para evitar suplantaciones.
-    Mercado Pago reintenta si no recibe 200 OK, por eso retornamos 200 tras procesar.
-    """
+    """Activa PRO tras verificar el pago y confirmar la transacción local."""
     try:
         data = await request.json()
-        logger.info(f"Webhook recibido: {data}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Notificación inválida") from exc
 
-        action = data.get("action")
-        type_ = data.get("type")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Notificación inválida")
+    if data.get("action") != "payment.created" and data.get("type") != "payment":
+        return {"status": "ignored"}
 
-        if action == "payment.created" or type_ == "payment":
-            raw_payment_id = data.get("data", {}).get("id") or request.query_params.get("data.id")
-            payment_id = str(raw_payment_id) if raw_payment_id else None
+    payload = data.get("data")
+    body_id = payload.get("id") if isinstance(payload, dict) else None
+    query_id = request.query_params.get("data.id")
+    payment_id = str(query_id or body_id or "")
+    if not payment_id or len(payment_id) > 128 or (query_id and body_id and query_id != str(body_id)):
+        raise HTTPException(status_code=400, detail="Identificador de pago inválido")
 
-            # Validación de firma x-signature si el secret está configurado
-            if settings.mp_webhook_secret and payment_id:
-                x_signature = request.headers.get("x-signature")
-                x_request_id = request.headers.get("x-request-id")
-                is_valid = verify_mp_signature(
-                    x_signature=x_signature,
-                    x_request_id=x_request_id,
-                    data_id=payment_id,
-                    secret=settings.mp_webhook_secret,
-                )
-                if not is_valid:
-                    logger.warning(f"Firma de webhook Mercado Pago inválida para payment_id: {payment_id}")
-                    return {"status": "ignored", "reason": "invalid_signature"}
+    secret = settings.mp_webhook_secret
+    if not secret and settings.environment.lower() == "production":
+        raise HTTPException(status_code=503, detail="Firma de pagos sin configurar")
+    if not verify_mp_signature(
+        request.headers.get("x-signature"),
+        request.headers.get("x-request-id"),
+        payment_id,
+        secret,
+    ):
+        return {"status": "ignored", "reason": "invalid_signature"}
 
-            if payment_id:
-                sdk = _get_mp_sdk()
-                payment_info = sdk.payment().get(payment_id)
-                payment = payment_info.get("response", {})
+    sdk = _get_mp_sdk()
+    try:
+        payment_info = await run_in_threadpool(sdk.payment().get, payment_id)
+        payment = payment_info.get("response")
+        if payment_info.get("status") != 200 or not isinstance(payment, dict) or not payment.get("status"):
+            raise ValueError("Mercado Pago no devolvió el pago consultado")
+    except Exception as exc:
+        logger.warning("No se pudo consultar el pago {}: {}", payment_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="No se pudo verificar el pago") from exc
 
-                if payment.get("status") == "approved":
-                    empresa_id_str = payment.get("external_reference")
-                    if empresa_id_str:
-                        empresa_id = UUID(empresa_id_str)
-                        user_repo = SqlAlchemyUserRepository(db)
-                        await user_repo.mark_user_as_premium(empresa_id)
-                        await db.commit()
-                        logger.info(f"¡Éxito! Empresa {empresa_id} marcada como PRO.")
+    if (
+        payment["status"] != "approved"
+        or payment.get("currency_id") != PRO_CURRENCY
+        or payment.get("transaction_amount") != float(PRO_PRICE)
+    ):
+        return {"status": "ignored"}
 
-    except HTTPException:
-        pass  # Token no configurado — no procesar
-    except Exception as e:
-        logger.error(f"Error procesando webhook de Mercado Pago: {e}")
+    try:
+        company_id = UUID(payment["external_reference"])
+        approved_at = datetime.fromisoformat(payment["date_approved"])
+        if approved_at.tzinfo is None:
+            raise ValueError("El pago no tiene zona horaria")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="El pago no contiene datos válidos de la suscripción") from exc
 
-    # Siempre devolver 200 OK para que MP no reintente
+    try:
+        await SqlAlchemyUserRepository(db).record_pro_payment(
+            company_id, payment_id, approved_at.astimezone(UTC)
+        )
+        await db.commit()
+    except Exception as exc:
+        await db.rollback()
+        logger.error("No se pudo registrar el pago {}: {}", payment_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="No se pudo registrar el pago") from exc
+
     return {"status": "ok"}

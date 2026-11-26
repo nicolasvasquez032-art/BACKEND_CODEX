@@ -30,6 +30,7 @@ class UserModel(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[UserRole] = mapped_column(Enum(UserRole, name="user_role"), nullable=False)
     is_premium: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    premium_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
@@ -38,6 +39,15 @@ class UserModel(Base):
     candidate_profile: Mapped["CandidateProfileModel | None"] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
+
+
+class ProPaymentModel(Base):
+    __tablename__ = "pagos_pro"
+
+    payment_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    company_id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("usuarios.id"))
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class CandidateProfileModel(Base):

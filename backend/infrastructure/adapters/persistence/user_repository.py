@@ -1,4 +1,5 @@
-from datetime import datetime
+from calendar import monthrange
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -10,6 +11,7 @@ from domain.entities.user import User, UserRole
 from infrastructure.adapters.persistence.models import (
     CandidateProfileModel,
     PasswordResetTokenModel,
+    ProPaymentModel,
     UserModel,
 )
 
@@ -41,11 +43,31 @@ class SqlAlchemyUserRepository:
             model.password_hash = new_password_hash
             await self._session.flush()
 
-    async def mark_user_as_premium(self, user_id: UUID) -> None:
-        model = await self._session.get(UserModel, user_id)
-        if model is not None:
-            model.is_premium = True
-            await self._session.flush()
+    async def record_pro_payment(
+        self, company_id: UUID, payment_id: str, approved_at: datetime
+    ) -> bool:
+        result = await self._session.execute(
+            select(UserModel)
+            .where(UserModel.id == company_id, UserModel.role == UserRole.COMPANY)
+            .with_for_update()
+        )
+        company = result.scalar_one_or_none()
+        if company is None or await self._session.get(ProPaymentModel, payment_id):
+            return False
+
+        starts_at = max(approved_at, company.premium_expires_at or approved_at)
+        year = starts_at.year + (starts_at.month == 12)
+        month = starts_at.month % 12 + 1
+        day = min(starts_at.day, monthrange(year, month)[1])
+        expires_at = starts_at.replace(year=year, month=month, day=day)
+        company.premium_expires_at = expires_at
+        self._session.add(ProPaymentModel(
+            payment_id=payment_id,
+            company_id=company_id,
+            approved_at=approved_at,
+            expires_at=expires_at,
+        ))
+        return True
 
     # ── Perfiles de candidato ────────────────────────────────────────────────
 
@@ -171,14 +193,16 @@ class SqlAlchemyUserRepository:
 
     @staticmethod
     def _to_user_entity(model: UserModel) -> User:
+        expires_at = model.premium_expires_at
         return User(
             id=model.id,
             email=model.email,
             password_hash=model.password_hash,
             role=model.role,
-            is_premium=model.is_premium,
+            is_premium=model.is_premium or (expires_at is not None and expires_at > datetime.now(UTC)),
             created_at=model.created_at,
             nombre=getattr(model, "nombre", None),
+            premium_expires_at=None if model.is_premium else expires_at,
         )
 
     @staticmethod

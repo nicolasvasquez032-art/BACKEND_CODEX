@@ -68,12 +68,25 @@ class SqlAlchemyVacanteRepository:
                 )
             )
         stmt = (
-            stmt.order_by(VacanteModel.es_destacada.desc(), VacanteModel.creado_en.desc())
+            stmt.order_by(VacanteModel.es_destacada.desc(), VacanteModel.creado_en.desc(), VacanteModel.id.desc())
             .offset(offset)
             .limit(limit)
         )
         result = await self._session.execute(stmt)
         return [self._to_entity(m) for m in result.scalars().all()]
+
+    async def list_for_moderation(
+        self, estado: VacanteEstado | None, offset: int, limit: int
+    ) -> list[Vacante]:
+        stmt = select(VacanteModel)
+        if estado is not None:
+            stmt = stmt.where(VacanteModel.estado == estado)
+        result = await self._session.execute(
+            stmt.order_by(VacanteModel.creado_en.desc(), VacanteModel.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return [self._to_entity(model) for model in result.scalars().all()]
 
     async def set_destacada(self, vacante_id: UUID, es_destacada: bool = True) -> Vacante:
         model = await self._session.get(VacanteModel, vacante_id)

@@ -13,6 +13,7 @@ from infrastructure.api.routers import (
     auth_router,
     chat_router,
     health_router,
+    interview_simulator_router,
     notificaciones_router,
     pagos_router,
     postulaciones_router,
@@ -173,6 +174,7 @@ def create_app() -> FastAPI:
     app.include_router(pagos_router)
     app.include_router(admin_router)
     app.include_router(chat_router)
+    app.include_router(interview_simulator_router)
 
     import os
     import re

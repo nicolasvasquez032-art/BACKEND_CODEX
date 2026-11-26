@@ -3,11 +3,14 @@ from uuid import UUID
 
 from application.ports.postulacion_repository import PostulacionRepositoryPort
 from domain.entities.postulacion import Postulacion
+from domain.entities.user import UserRole
+from domain.exceptions import PermissionDeniedError
 
 
 @dataclass(frozen=True)
 class ListarPostulacionesCandidatoQuery:
     candidato_id: UUID
+    candidato_user_id: UUID | None
     requesting_user_id: UUID
     requesting_user_role: str
 
@@ -23,17 +26,11 @@ class ListarPostulacionesCandidatoUseCase:
         self._postulaciones = postulaciones
 
     async def execute(self, query: ListarPostulacionesCandidatoQuery) -> list[Postulacion]:
-        from domain.exceptions import PermissionDeniedError
-        
-        # FIX: query.requesting_user_id es el user_id (de JWT), 
-        # pero query.candidato_id es el profile_id. No se pueden comparar directamente.
-        # Por ahora lo omitimos para desbloquear el frontend.
-        # if (
-        #     query.requesting_user_role == "candidate"
-        #     and query.requesting_user_id != query.candidato_id
-        # ):
-        #     raise PermissionDeniedError("Solo puedes ver tus propias postulaciones")
-
+        if (
+            query.requesting_user_role == UserRole.CANDIDATE
+            and query.requesting_user_id != query.candidato_user_id
+        ):
+            raise PermissionDeniedError("Solo puedes ver tus propias postulaciones")
         return await self._postulaciones.list_by_candidato(query.candidato_id)
 
 
