@@ -82,117 +82,28 @@ jobs:
           docker push "${DOCKER_USER}/talentmatch-ml-service:latest"
 
   deploy-to-ec2:
+    if: github.ref == 'refs/heads/main'
     concurrency:
       group: talentmatch-production
-    needs: build-and-push
+    needs: run-tests
     runs-on: ubuntu-latest
     steps:
-      - name: Configure SSH Key
+      - uses: actions/checkout@v4
+      - name: Configure SSH
         env:
           AWS_KEY: ${{ secrets.AWS_PRIVATE_KEY }}
           AWS_HOST: ${{ secrets.AWS_HOST }}
         run: |
-          mkdir -p ~/.ssh
-          echo "$AWS_KEY" > ~/.ssh/key.pem
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AWS_KEY" > ~/.ssh/key.pem
           chmod 600 ~/.ssh/key.pem
           ssh-keyscan -H "$AWS_HOST" >> ~/.ssh/known_hosts
 
-      - name: Deploy and Restart Server
+      - name: Deploy systemd release
         env:
           RELEASE_TAG: ${{ github.sha }}
-          DOCKER_USER: ${{ secrets.DOCKER_USERNAME }}
           AWS_USER: ${{ secrets.AWS_USERNAME }}
           AWS_HOST: ${{ secrets.AWS_HOST }}
         run: |
-          ssh -i ~/.ssh/key.pem "${AWS_USER}@${AWS_HOST}" bash -s -- "$DOCKER_USER" "$RELEASE_TAG" <<'REMOTE'
-          set -Eeuo pipefail
-
-          docker_user=$1
-          release_tag=$2
-          backend_image="$docker_user/talentmatch-backend:$release_tag"
-          ml_image="$docker_user/talentmatch-ml-service:$release_tag"
-          cd "$HOME/BACKEND_CODEX/backend"
-          test -s .env
-
-          sudo docker pull "$ml_image"
-          sudo docker pull "$backend_image"
-          sudo docker run --rm --network host --env-file .env "$backend_image" alembic upgrade head
-
-          if sudo docker container inspect talentmatch-redis >/dev/null 2>&1; then
-            sudo docker start talentmatch-redis >/dev/null
-          else
-            sudo docker run -d --name talentmatch-redis --restart unless-stopped --network host \
-              redis:7-alpine redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
-          fi
-
-          replaced=()
-          rollback() {
-            status=$?
-            trap - EXIT
-            if (( status != 0 )); then
-              for name in "${replaced[@]}"; do
-                sudo docker rm -f "$name" >/dev/null 2>&1 || true
-                if sudo docker container inspect "$name-previous" >/dev/null 2>&1; then
-                  sudo docker rename "$name-previous" "$name"
-                  sudo docker start "$name"
-                fi
-              done
-            fi
-            exit "$status"
-          }
-          trap rollback EXIT
-
-          preserve_previous() {
-            local name=$1
-            if sudo docker container inspect "$name" >/dev/null 2>&1; then
-              sudo docker rename "$name" "$name-previous"
-              replaced+=("$name")
-              sudo docker stop "$name-previous"
-            else
-              replaced+=("$name")
-            fi
-          }
-
-          wait_for_health() {
-            local name=$1 port=$2
-            for (( attempt=0; attempt<36; attempt++ )); do
-              if [[ "$(sudo docker inspect -f '{{.State.Running}}' "$name")" == true ]] &&
-                curl --fail --silent --max-time 3 "http://127.0.0.1:$port/health" >/dev/null; then
-                return 0
-              fi
-              sleep 5
-            done
-            sudo docker logs --tail 50 "$name"
-            return 1
-          }
-
-          preserve_previous talentmatch-ml-service-prod
-          sudo docker run -d --name talentmatch-ml-service-prod --restart unless-stopped \
-            --network host --env-file .env -e PORT=8001 -e WORKERS=2 \
-            --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 "$ml_image"
-          wait_for_health talentmatch-ml-service-prod 8001
-
-          preserve_previous talentmatch-backend-prod
-          sudo docker run -d --name talentmatch-backend-prod --restart unless-stopped \
-            --network host --env-file .env -e ENVIRONMENT=production -e CORS_ORIGINS='*' \
-            -e ML_SERVICE_URL=http://localhost:8001 -e REDIS_URL=redis://localhost:6379/0 \
-            -e PORT=8000 -e WORKERS=2 \
-            --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 "$backend_image"
-          wait_for_health talentmatch-backend-prod 8000
-          trap - EXIT
-
-          for name in "${replaced[@]}"; do
-            if sudo docker container inspect "$name-previous" >/dev/null 2>&1; then
-              sudo docker rm "$name-previous"
-            fi
-          done
-
-          if [[ -f "$HOME/BACKEND_CODEX/scripts/backup_db.sh" ]]; then
-            mkdir -p "$HOME/backups"
-            current_cron=$(crontab -l 2>/dev/null || true)
-            {
-              printf '%s\n' "$current_cron" | sed '/backup_db\.sh/d'
-              printf '%s\n' '0 2 * * * /bin/bash "$HOME/BACKEND_CODEX/scripts/backup_db.sh" >> "$HOME/backups/talentmatch_backup.log" 2>&1'
-            } | crontab -
-          fi
-          REMOTE
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/key.pem \
+            "${AWS_USER}@${AWS_HOST}" bash -s -- "$RELEASE_TAG" < scripts/deploy_systemd.sh

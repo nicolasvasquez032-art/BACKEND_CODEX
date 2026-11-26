@@ -47,13 +47,13 @@ Este proyecto utiliza una estrategia de 3 ramas para asegurar la calidad del có
 
 ## CI/CD y Despliegue en AWS EC2
 
-El pipeline en `.github/workflows/deploy.yml` ejecuta pruebas en `desarrollo` y `main`. Los pushes a `main` también compilan y despliegan:
-- **`talentmatch-backend`** (Puerto 8000)
-- **`talentmatch-ml-service`** (Puerto 8001)
+El pipeline en `.github/workflows/deploy.yml` ejecuta pruebas en `desarrollo` y `main`. En `main` publica imágenes Docker y despliega en EC2 mediante SSH. La instancia ejecuta `talentmatch.service` (puerto 8000) y `talentmatch-ml.service` (puerto 8001) con systemd, desde `~/BACKEND_CODEX` y `~/venv`.
+
+El despliegue verifica un respaldo de PostgreSQL, aplica las migraciones y reinicia los servicios modificados. Si falla la comprobación de salud después del cambio de código, restaura la revisión anterior de los servicios.
 
 ## Respaldos Automáticos de Base de Datos
 
 En el directorio `scripts/` se incluyen herramientas automatizadas de mantenimiento:
 - **`backup_db.sh`**: Ejecuta `pg_dump` con compresión `.sql.gz`, rotación automática de respaldos (por defecto 7 días) y soporte opcional de subida a **AWS S3**.
 - **`restore_db.sh`**: Permite restaurar de forma segura un respaldo previo.
-- **Cronjob diario (02:00 AM UTC):** Configurado automáticamente en el servidor EC2 durante el despliegue.
+- **Respaldo previo al despliegue:** Se guarda en `~/backups` del servidor EC2 antes de aplicar migraciones.
