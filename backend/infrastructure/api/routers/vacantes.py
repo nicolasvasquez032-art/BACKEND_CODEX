@@ -18,29 +18,38 @@ from application.use_cases.eliminar_vacante import EliminarVacanteCommand, Elimi
 from application.use_cases.listar_vacantes import ListarVacantesQuery, ListarVacantesUseCase
 from application.use_cases.publicar_vacante import PublicarVacanteCommand, PublicarVacanteUseCase
 from domain.entities.user import User, UserRole
+from domain.entities.vacante import Vacante, VacanteEstado
 from domain.exceptions import PermissionDeniedError, VacanteNotFoundError
 from infrastructure.adapters.cache.redis_cache_service import RedisCacheService
 from infrastructure.adapters.fcm_adapter import RealFcmAdapter
 from infrastructure.adapters.ml_client.http_ml_service import HttpMlServiceAdapter
 from infrastructure.adapters.persistence.database import get_read_session, get_session
-from infrastructure.adapters.persistence.models import PostulacionModel
+from infrastructure.adapters.persistence.models import PostulacionModel, UserModel
 from infrastructure.adapters.persistence.notificacion_repository import (
     SqlAlchemyNotificacionRepository,
 )
 from infrastructure.adapters.persistence.vacante_repository import SqlAlchemyVacanteRepository
+from infrastructure.api.company_helpers import fetch_company_names_by_id, resolve_company_name
 from infrastructure.api.dependencies import get_current_user, require_role
 from infrastructure.api.schemas.vacantes import (
     ActualizarVacanteRequest,
     CambiarEstadoVacanteRequest,
+    CompanyVacanciesResponse,
     PublicarVacanteRequest,
     VacanteResponse,
 )
 from infrastructure.config import settings
 
 router = APIRouter(prefix="/vacantes", tags=["vacantes"])
+FREE_ACTIVE_LIMIT = 2
 
 
-def _to_response(vacante, lang: str | None = None, total_postulaciones: int = 0) -> VacanteResponse:
+def _to_response(
+    vacante,
+    lang: str | None = None,
+    total_postulaciones: int = 0,
+    empresa_nombre: str | None = None,
+) -> VacanteResponse:
     localized = I18nService.translate_vacante_fields(
         titulo=vacante.titulo,
         descripcion=vacante.descripcion,
@@ -52,6 +61,7 @@ def _to_response(vacante, lang: str | None = None, total_postulaciones: int = 0)
     return VacanteResponse(
         id=vacante.id,
         empresa_id=vacante.empresa_id,
+        empresa_nombre=empresa_nombre,
         titulo=localized["titulo"],
         descripcion=localized["descripcion"],
         requisitos=localized["requisitos"],
@@ -95,21 +105,83 @@ async def listar_vacantes(
     vacantes = await use_case.execute(
         ListarVacantesQuery(ubicacion=ubicacion, categoria=categoria, query=q, offset=offset, limit=limit)
     )
-    vacante_ids = [v.id for v in vacantes]
-    counts_map = {}
-    if vacante_ids:
-        counts_res = await session.execute(
-            select(PostulacionModel.vacante_id, func.count(PostulacionModel.id))
-            .where(PostulacionModel.vacante_id.in_(vacante_ids))
-            .group_by(PostulacionModel.vacante_id)
-        )
-        counts_map = {row[0]: row[1] for row in counts_res.all()}
-
-    result = [_to_response(v, lang=lang, total_postulaciones=counts_map.get(v.id, 0)) for v in vacantes]
+    result = await _responses_with_application_counts(vacantes, session, lang)
 
     # 3. Guardar en Redis de forma asíncrona con TTL de 60 segundos
     await cache.set_json(cache_key, [item.model_dump(mode="json") for item in result], ttl=60)
     return result
+
+
+async def _responses_with_application_counts(
+    vacantes: list[Vacante], session: AsyncSession, lang: str | None
+) -> list[VacanteResponse]:
+    if not vacantes:
+        return []
+    counts = await session.execute(
+        select(PostulacionModel.vacante_id, func.count(PostulacionModel.id))
+        .where(PostulacionModel.vacante_id.in_([vacante.id for vacante in vacantes]))
+        .group_by(PostulacionModel.vacante_id)
+    )
+    count_by_id = dict(counts.all())
+    company_names = await fetch_company_names_by_id(
+        session, [vacante.empresa_id for vacante in vacantes]
+    )
+    return [
+        _to_response(
+            vacante,
+            lang=lang,
+            total_postulaciones=count_by_id.get(vacante.id, 0),
+            empresa_nombre=company_names.get(vacante.empresa_id),
+        )
+        for vacante in vacantes
+    ]
+
+
+@router.get("/empresa/me", response_model=CompanyVacanciesResponse)
+async def listar_vacantes_empresa(
+    request: Request,
+    estado: VacanteEstado | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    current_user: User = Depends(require_role(UserRole.COMPANY)),
+    session: AsyncSession = Depends(get_session),
+) -> CompanyVacanciesResponse:
+    repo = SqlAlchemyVacanteRepository(session)
+    vacantes = await repo.list_for_company(current_user.id, estado, offset, limit)
+    counts, total_applications, average_match = await repo.company_summary(current_user.id)
+    return CompanyVacanciesResponse(
+        items=await _responses_with_application_counts(
+            vacantes, session, request.headers.get("accept-language")
+        ),
+        counts=counts,
+        total_applications=total_applications,
+        average_match=average_match,
+        active_limit=None if current_user.is_premium else FREE_ACTIVE_LIMIT,
+    )
+
+
+async def _require_publication_slot(
+    repo: SqlAlchemyVacanteRepository,
+    user: User,
+    lang: str | None,
+    vacante_id: UUID | None = None,
+) -> None:
+    if user.is_premium:
+        return
+    await repo.lock_company(user.id)
+    if vacante_id is not None:
+        existing = await repo.find_by_id(vacante_id)
+        if existing is None or existing.empresa_id != user.id or existing.esta_activa():
+            return  # The use case handles ownership and existing active vacancies.
+    if await repo.count_company_active(user.id) >= FREE_ACTIVE_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Your free plan allows up to 2 active jobs."
+                if (lang or "").lower().startswith("en")
+                else "Tu plan gratuito permite hasta 2 vacantes activas."
+            ),
+        )
 
 
 @router.post("/{vacante_id}/destacar", response_model=VacanteResponse)
@@ -128,7 +200,7 @@ async def destacar_vacante(
     
     updated = await repo.set_destacada(vacante_id, True)
     await session.commit()
-    return _to_response(updated)
+    return _to_response(updated, empresa_nombre=resolve_company_name(current_user))
 
 
 @router.get("/{vacante_id}", response_model=VacanteResponse)
@@ -150,7 +222,13 @@ async def obtener_vacante(
         select(func.count(PostulacionModel.id)).where(PostulacionModel.vacante_id == vacante_id)
     )
     total_post = post_count_res.scalar_one_or_none() or 0
-    return _to_response(vacante, lang=lang, total_postulaciones=total_post)
+    empresa_user = await session.get(UserModel, vacante.empresa_id)
+    return _to_response(
+        vacante,
+        lang=lang,
+        total_postulaciones=total_post,
+        empresa_nombre=resolve_company_name(empresa_user),
+    )
 
 
 @router.post("", response_model=VacanteResponse, status_code=status.HTTP_201_CREATED)
@@ -171,6 +249,7 @@ async def publicar_vacante(
     use_case = PublicarVacanteUseCase(repo, ml_service, notificacion_repo, push_port)
 
     try:
+        await _require_publication_slot(repo, current_user, lang)
         vacante = await use_case.execute(
             PublicarVacanteCommand(
                 empresa_id=current_user.id,
@@ -194,7 +273,7 @@ async def publicar_vacante(
             detail=I18nService.translate_error("Error al guardar la vacante", lang=lang),
         ) from exc
 
-    return _to_response(vacante, lang=lang)
+    return _to_response(vacante, lang=lang, empresa_nombre=resolve_company_name(current_user))
 
 
 @router.put("/{vacante_id}", response_model=VacanteResponse)
@@ -246,7 +325,7 @@ async def actualizar_vacante(
             detail=I18nService.translate_error("Error al actualizar la vacante", lang=lang),
         ) from exc
 
-    return _to_response(vacante, lang=lang)
+    return _to_response(vacante, lang=lang, empresa_nombre=resolve_company_name(current_user))
 
 
 @router.patch("/{vacante_id}/estado", response_model=VacanteResponse)
@@ -263,6 +342,8 @@ async def cambiar_estado_vacante(
     lang = http_request.headers.get("accept-language")
 
     try:
+        if request.estado == VacanteEstado.ACTIVA:
+            await _require_publication_slot(repo, current_user, lang, vacante_id)
         vacante = await use_case.execute(
             CambiarEstadoVacanteCommand(
                 vacante_id=vacante_id,
@@ -291,7 +372,7 @@ async def cambiar_estado_vacante(
             detail=I18nService.translate_error("Error al cambiar el estado", lang=lang),
         ) from exc
 
-    return _to_response(vacante, lang=lang)
+    return _to_response(vacante, lang=lang, empresa_nombre=resolve_company_name(current_user))
 
 
 @router.delete("/{vacante_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -15,6 +15,7 @@ from infrastructure.adapters.ml_client.http_ml_service import HttpMlServiceAdapt
 from infrastructure.adapters.persistence.database import get_read_session
 from infrastructure.adapters.persistence.user_repository import SqlAlchemyUserRepository
 from infrastructure.adapters.persistence.vacante_repository import SqlAlchemyVacanteRepository
+from infrastructure.api.company_helpers import fetch_company_names_by_id
 from infrastructure.api.dependencies import get_current_user, require_role
 from infrastructure.config import settings
 
@@ -25,6 +26,7 @@ class RecomendacionResponse(BaseModel):
     vacante_id: UUID
     titulo: str
     empresa_id: UUID
+    empresa_nombre: str | None = None
     score_similitud: float
     explicacion: str
     descripcion: str | None = None
@@ -137,6 +139,9 @@ async def obtener_recomendaciones(
             ]
 
     vacantes_repo = SqlAlchemyVacanteRepository(session)
+    company_names = await fetch_company_names_by_id(
+        session, [r.empresa_id for r in recomendaciones]
+    )
     response_items: list[RecomendacionResponse] = []
     for r in recomendaciones:
         v = await vacantes_repo.find_by_id(r.vacante_id)
@@ -161,6 +166,7 @@ async def obtener_recomendaciones(
                     vacante_id=v.id,
                     titulo=t_fields["titulo"],
                     empresa_id=v.empresa_id,
+                    empresa_nombre=company_names.get(v.empresa_id),
                     score_similitud=r.score_similitud,
                     explicacion=explicacion,
                     descripcion=t_fields["descripcion"],
@@ -177,6 +183,7 @@ async def obtener_recomendaciones(
                     vacante_id=r.vacante_id,
                     titulo=I18nService.translate_title(r.titulo, lang),
                     empresa_id=r.empresa_id,
+                    empresa_nombre=company_names.get(r.empresa_id),
                     score_similitud=r.score_similitud,
                     explicacion=I18nService.translate_recommendation_explanation(r.explicacion, lang),
                 )

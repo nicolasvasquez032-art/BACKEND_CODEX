@@ -37,6 +37,7 @@ class CambiarEstadoVacanteRequest(BaseModel):
 class VacanteResponse(BaseModel):
     id: UUID
     empresa_id: UUID
+    empresa_nombre: str | None = None
     titulo: str
     descripcion: str
     requisitos: list[str]
@@ -50,3 +51,11 @@ class VacanteResponse(BaseModel):
     creado_en: datetime
     total_postulaciones: int = 0
     es_destacada: bool = False
+
+
+class CompanyVacanciesResponse(BaseModel):
+    items: list[VacanteResponse]
+    counts: dict[VacanteEstado, int]
+    total_applications: int
+    average_match: float | None
+    active_limit: int | None

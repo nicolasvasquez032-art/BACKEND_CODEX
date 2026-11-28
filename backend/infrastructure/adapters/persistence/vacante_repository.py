@@ -1,10 +1,10 @@
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from domain.entities.vacante import Vacante, VacanteEstado
-from infrastructure.adapters.persistence.models import VacanteModel
+from infrastructure.adapters.persistence.models import PostulacionModel, UserModel, VacanteModel
 
 
 class SqlAlchemyVacanteRepository:
@@ -87,6 +87,51 @@ class SqlAlchemyVacanteRepository:
             .limit(limit)
         )
         return [self._to_entity(model) for model in result.scalars().all()]
+
+    async def list_for_company(
+        self, company_id: UUID, estado: VacanteEstado | None, offset: int, limit: int
+    ) -> list[Vacante]:
+        stmt = select(VacanteModel).where(VacanteModel.empresa_id == company_id)
+        if estado is not None:
+            stmt = stmt.where(VacanteModel.estado == estado)
+        result = await self._session.execute(
+            stmt.order_by(VacanteModel.creado_en.desc(), VacanteModel.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return [self._to_entity(model) for model in result.scalars().all()]
+
+    async def company_summary(
+        self, company_id: UUID
+    ) -> tuple[dict[VacanteEstado, int], int, float | None]:
+        states = await self._session.execute(
+            select(VacanteModel.estado, func.count())
+            .where(VacanteModel.empresa_id == company_id)
+            .group_by(VacanteModel.estado)
+        )
+        score = PostulacionModel.score_match
+        applications = await self._session.execute(
+            select(func.count(), func.avg(case((score <= 1, score * 100), else_=score)))
+            .join(VacanteModel, VacanteModel.id == PostulacionModel.vacante_id)
+            .where(VacanteModel.empresa_id == company_id)
+        )
+        total_applications, average = applications.one()
+        return dict(states.all()), total_applications, average
+
+    async def lock_company(self, company_id: UUID) -> None:
+        # Serialize publications and reactivations for one company.
+        await self._session.execute(
+            select(UserModel.id).where(UserModel.id == company_id).with_for_update()
+        )
+
+    async def count_company_active(self, company_id: UUID) -> int:
+        count = await self._session.scalar(
+            select(func.count()).select_from(VacanteModel).where(
+                VacanteModel.empresa_id == company_id,
+                VacanteModel.estado == VacanteEstado.ACTIVA,
+            )
+        )
+        return count or 0
 
     async def set_destacada(self, vacante_id: UUID, es_destacada: bool = True) -> Vacante:
         model = await self._session.get(VacanteModel, vacante_id)

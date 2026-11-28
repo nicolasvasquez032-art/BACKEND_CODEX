@@ -1,3 +1,4 @@
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -28,6 +29,7 @@ class NotificacionResponse(BaseModel):
     mensaje: str
     leido: bool
     creado_en: str
+    metadata: dict[str, Any] | None = None
 
 
 @router.post("/token-dispositivo", status_code=status.HTTP_200_OK)
@@ -69,7 +71,8 @@ async def obtener_notificaciones(
             tipo=n.tipo,
             mensaje=n.mensaje,
             leido=n.leido,
-            creado_en=n.creado_en.isoformat()
+            creado_en=n.creado_en.isoformat(),
+            metadata=getattr(n, "metadata", None),
         )
         for n in notificaciones
     ]

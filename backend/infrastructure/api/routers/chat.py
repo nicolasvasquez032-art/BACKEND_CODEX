@@ -381,6 +381,7 @@ async def send_message(
             usuario_id=recipient_id,
             tipo="chat_mensaje",
             mensaje=f"{sender_type} te ha enviado un mensaje.",
+            extra_data={"room_id": str(room_id), "sender_id": str(current_user.id)},
             leido=False,
         )
         session.add(notif)
@@ -460,6 +461,7 @@ async def iniciar_videollamada_chat(
             usuario_id=room.candidato_id,
             tipo="videollamada",
             mensaje=f"Invitación a videollamada de entrevista: {titulo}",
+            extra_data={"room_id": str(room.id), "meeting_url": meeting_url},
             leido=False,
         )
         session.add(notif)
@@ -550,6 +552,11 @@ async def programar_entrevista_chat(
             usuario_id=room.candidato_id,
             tipo="entrevista_programada",
             mensaje=f"Entrevista programada para el {fecha_hora}: {titulo}",
+            extra_data={
+                "room_id": str(room_id),
+                "meeting_url": meeting_url,
+                "fecha_hora": fecha_hora,
+            },
             leido=False,
         )
         session.add(notif)

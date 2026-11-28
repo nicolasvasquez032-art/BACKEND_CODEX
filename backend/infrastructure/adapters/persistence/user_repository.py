@@ -221,6 +221,7 @@ class SqlAlchemyUserRepository:
             about_me=model.about_me,
             job_title=model.job_title,
             cv_file_url=model.cv_file_url,
+            embedding=list(model.embedding) if model.embedding is not None else None,
         )
 
     @staticmethod

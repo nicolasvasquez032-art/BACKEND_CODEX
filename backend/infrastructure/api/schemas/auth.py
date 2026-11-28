@@ -26,6 +26,31 @@ class CompanyProfileUpdateRequest(BaseModel):
     nombre: str = Field(min_length=2, max_length=180)
     sector: str | None = Field(default=None, max_length=100)
     ubicacion: str | None = Field(default=None, max_length=180)
+    color_index: int | None = Field(default=None, ge=0, le=20)
+
+
+class CompanyTeamMemberResponse(BaseModel):
+    id: UUID
+    email: EmailStr
+    role: str
+    status: str
+    created_at: datetime
+
+
+class CompanyTeamInviteRequest(BaseModel):
+    email: EmailStr
+    role: str = Field(default="Reclutador", min_length=2, max_length=60)
+
+
+class CompanyProfileResponse(BaseModel):
+    id: UUID
+    email: EmailStr
+    nombre: str | None = None
+    sector: str | None = None
+    ubicacion: str | None = None
+    color_index: int = 0
+    is_premium: bool = False
+    team_members: list[CompanyTeamMemberResponse] = Field(default_factory=list)
 
 
 class LoginRequest(BaseModel):

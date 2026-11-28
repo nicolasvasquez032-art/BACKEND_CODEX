@@ -17,4 +17,5 @@ class CandidateProfile:
     about_me: str | None = None
     job_title: str | None = None
     cv_file_url: str | None = None
+    embedding: list[float] | None = field(default=None, compare=False, hash=False)
 

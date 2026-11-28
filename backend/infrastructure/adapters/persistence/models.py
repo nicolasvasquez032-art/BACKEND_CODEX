@@ -1,8 +1,10 @@
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Enum,
@@ -35,9 +37,30 @@ class UserModel(Base):
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
     nombre: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    sector: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    ubicacion: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    color_index: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
 
     candidate_profile: Mapped["CandidateProfileModel | None"] = relationship(
         back_populates="user", cascade="all, delete-orphan"
+    )
+
+
+class CompanyTeamMemberModel(Base):
+    __tablename__ = "empresa_equipo"
+    __table_args__ = (
+        UniqueConstraint("empresa_id", "email", name="uq_empresa_equipo_email"),
+    )
+
+    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    empresa_id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("usuarios.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    role: Mapped[str] = mapped_column(String(60), nullable=False, default="Reclutador")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="invitado")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
@@ -164,6 +187,7 @@ class NotificacionModel(Base):
     )
     tipo: Mapped[str] = mapped_column(String(50), nullable=False)
     mensaje: Mapped[str] = mapped_column(Text, nullable=False)
+    extra_data: Mapped[dict[str, Any] | None] = mapped_column("metadata", JSON, nullable=True)
     leido: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     creado_en: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)

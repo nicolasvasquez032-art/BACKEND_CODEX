@@ -12,7 +12,8 @@ from domain.entities.candidate_profile import CandidateProfile
 from domain.exceptions import CVProcessingError, PermissionDeniedError, ProfileNotFoundError
 
 _SUPPORTED_MIME_TYPES = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
-_MAX_CV_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_CV_BYTES = 10 * 1024 * 1024  # 10 MB
+_MAX_CV_BYTES = MAX_CV_BYTES
 
 
 @dataclass(frozen=True)

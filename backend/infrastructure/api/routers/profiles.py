@@ -13,7 +13,8 @@ from application.use_cases.update_candidate_profile import (
     UpdateCandidateProfileCommand,
     UpdateCandidateProfileUseCase,
 )
-from application.use_cases.upload_cv import UploadCvCommand, UploadCvUseCase
+from application.use_cases.upload_cv import MAX_CV_BYTES, UploadCvCommand, UploadCvUseCase
+from domain.entities.candidate_profile import CandidateProfile
 from domain.entities.user import User, UserRole
 from domain.exceptions import CVProcessingError, PermissionDeniedError, ProfileNotFoundError
 from infrastructure.adapters.cv_parser.composite_parser import CompositeCvParser
@@ -31,6 +32,24 @@ from infrastructure.api.schemas.profiles import (
 from infrastructure.config import settings
 
 router = APIRouter(prefix="/perfiles", tags=["perfiles"])
+
+
+def _to_profile_response(profile: CandidateProfile) -> ProfileResponse:
+    return ProfileResponse(
+        id=profile.id,
+        user_id=profile.user_id,
+        full_name=profile.full_name,
+        skills=profile.skills,
+        experience_years=profile.experience_years,
+        location=profile.location,
+        education=profile.education,
+        cv_text=profile.cv_text,
+        phone=profile.phone,
+        portfolio_url=profile.portfolio_url,
+        about_me=profile.about_me,
+        job_title=profile.job_title,
+        cv_file_url=profile.cv_file_url,
+    )
 
 
 class BackgroundMlServiceAdapter:
@@ -72,20 +91,7 @@ async def get_my_profile(
     if profile is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Perfil no encontrado")
 
-    return ProfileResponse(
-        id=profile.id,
-        user_id=profile.user_id,
-        full_name=profile.full_name,
-        skills=profile.skills,
-        experience_years=profile.experience_years,
-        location=profile.location,
-        education=profile.education,
-        cv_text=profile.cv_text,
-        phone=profile.phone,
-        portfolio_url=profile.portfolio_url,
-        about_me=profile.about_me,
-        job_title=profile.job_title,
-    )
+    return _to_profile_response(profile)
 
 
 @router.get("/{profile_id}", response_model=ProfileResponse)
@@ -115,20 +121,7 @@ async def get_profile(
     except PermissionDeniedError:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acceso denegado")
 
-    return ProfileResponse(
-        id=profile.id,
-        user_id=profile.user_id,
-        full_name=profile.full_name,
-        skills=profile.skills,
-        experience_years=profile.experience_years,
-        location=profile.location,
-        education=profile.education,
-        cv_text=profile.cv_text,
-        phone=profile.phone,
-        portfolio_url=profile.portfolio_url,
-        about_me=profile.about_me,
-        job_title=profile.job_title,
-    )
+    return _to_profile_response(profile)
 
 
 @router.put("/{profile_id}", response_model=ProfileResponse)
@@ -179,20 +172,7 @@ async def update_profile(
             detail="Error al guardar los cambios",
         ) from exc
 
-    return ProfileResponse(
-        id=profile.id,
-        user_id=profile.user_id,
-        full_name=profile.full_name,
-        skills=profile.skills,
-        experience_years=profile.experience_years,
-        location=profile.location,
-        education=profile.education,
-        cv_text=profile.cv_text,
-        phone=profile.phone,
-        portfolio_url=profile.portfolio_url,
-        about_me=profile.about_me,
-        job_title=profile.job_title,
-    )
+    return _to_profile_response(profile)
 
 
 @router.post("/{profile_id}/cv", response_model=CVUploadResponse, status_code=status.HTTP_200_OK)
@@ -237,11 +217,11 @@ async def upload_cv(
 
     file_bytes = await file.read()
     
-    # 🛡️ PREVENCIÓN DoS (Límite de tamaño: 5MB)
-    if len(file_bytes) > 5 * 1024 * 1024:
+    # 🛡️ PREVENCIÓN DoS (Límite unificado con UploadCvUseCase: 10 MB)
+    if len(file_bytes) > MAX_CV_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="El archivo excede el límite de 5MB.",
+            detail="El archivo excede el límite de 10 MB.",
         )
 
     mime_type = content_type

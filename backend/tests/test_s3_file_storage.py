@@ -289,10 +289,10 @@ async def test_upload_cv_endpoint_validations_and_success():
         await upload_cv(fake_profile_id, mock_file_invalid, mock_bg, current_user=fake_candidate, cv_parser=mock_parser, session=mock_session)
     assert exc_info.value.status_code == 415
 
-    # 3. File too large (>5MB)
+    # 3. File too large (>10MB)
     mock_file_large = MagicMock()
     mock_file_large.content_type = "application/pdf"
-    mock_file_large.read = AsyncMock(return_value=b"A" * (6 * 1024 * 1024))
+    mock_file_large.read = AsyncMock(return_value=b"A" * (10 * 1024 * 1024 + 1))
     with pytest.raises(HTTPException) as exc_info:
         await upload_cv(fake_profile_id, mock_file_large, mock_bg, current_user=fake_candidate, cv_parser=mock_parser, session=mock_session)
     assert exc_info.value.status_code == 413

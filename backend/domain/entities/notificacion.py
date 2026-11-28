@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 
@@ -11,6 +12,7 @@ class Notificacion:
     id: UUID = field(default_factory=uuid4)
     leido: bool = False
     creado_en: datetime = field(default_factory=lambda: datetime.now(UTC))
+    metadata: dict[str, Any] | None = None
 
     def marcar_como_leida(self) -> None:
         self.leido = True

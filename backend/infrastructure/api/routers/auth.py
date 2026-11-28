@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from loguru import logger
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,9 +34,10 @@ from domain.exceptions import (
     InvalidCredentialsError,
     InvalidResetTokenError,
 )
+from infrastructure.adapters.cache.redis_cache_service import RedisCacheService
 from infrastructure.adapters.email.smtp_email_service import SmtpEmailService
 from infrastructure.adapters.persistence.database import get_session
-from infrastructure.adapters.persistence.models import UserModel
+from infrastructure.adapters.persistence.models import CompanyTeamMemberModel, UserModel
 from infrastructure.adapters.persistence.user_repository import SqlAlchemyUserRepository
 from infrastructure.adapters.security import JwtTokenService, PasslibPasswordHasher
 from infrastructure.api.dependencies import get_current_user, require_role
@@ -43,8 +45,11 @@ from infrastructure.api.rate_limiter import limiter
 from infrastructure.api.schemas.auth import (
     CandidateRegisterRequest,
     CandidateRegisterResponse,
+    CompanyProfileResponse,
     CompanyProfileUpdateRequest,
     CompanyRegisterRequest,
+    CompanyTeamInviteRequest,
+    CompanyTeamMemberResponse,
     ConfirmPasswordResetRequest,
     LoginRequest,
     RefreshTokenRequest,
@@ -201,19 +206,137 @@ async def register_company(
     )
 
 
+@router.get("/empresa/perfil", response_model=CompanyProfileResponse)
+async def get_company_profile(
+    current_user: User = Depends(require_role(UserRole.COMPANY)),
+    session: AsyncSession = Depends(get_session),
+) -> CompanyProfileResponse:
+    """Devuelve el perfil comercial de la empresa autenticada y su equipo."""
+    user_model = await session.get(UserModel, current_user.id)
+    if not user_model:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
+
+    team_res = await session.execute(
+        select(CompanyTeamMemberModel)
+        .where(CompanyTeamMemberModel.empresa_id == current_user.id)
+        .order_by(CompanyTeamMemberModel.created_at.asc())
+    )
+    members = [
+        CompanyTeamMemberResponse(
+            id=m.id,
+            email=m.email,
+            role=m.role,
+            status=m.status,
+            created_at=m.created_at,
+        )
+        for m in team_res.scalars().all()
+    ]
+    return CompanyProfileResponse(
+        id=user_model.id,
+        email=user_model.email,
+        nombre=user_model.nombre,
+        sector=user_model.sector,
+        ubicacion=user_model.ubicacion,
+        color_index=user_model.color_index or 0,
+        is_premium=current_user.is_premium,
+        team_members=members,
+    )
+
+
 @router.patch("/empresa/perfil")
 async def update_company_profile(
     payload: CompanyProfileUpdateRequest,
     current_user: User = Depends(require_role(UserRole.COMPANY)),
     session: AsyncSession = Depends(get_session),
 ):
-    """Permite a una empresa actualizar su nombre comercial, sector y ubicación."""
+    """Permite a una empresa actualizar su nombre comercial, sector, ubicación y color."""
     user_model = await session.get(UserModel, current_user.id)
     if not user_model:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Usuario no encontrado")
     user_model.nombre = payload.nombre.strip()
+    if payload.sector is not None:
+        user_model.sector = payload.sector.strip() or None
+    if payload.ubicacion is not None:
+        user_model.ubicacion = payload.ubicacion.strip() or None
+    if payload.color_index is not None:
+        user_model.color_index = payload.color_index
     await session.commit()
-    return {"status": "ok", "nombre": user_model.nombre}
+    try:
+        await RedisCacheService.get_instance().invalidate_vacantes_cache()
+    except Exception:
+        pass
+    return {
+        "status": "ok",
+        "nombre": user_model.nombre,
+        "sector": user_model.sector,
+        "ubicacion": user_model.ubicacion,
+        "color_index": user_model.color_index or 0,
+    }
+
+
+@router.post(
+    "/empresa/equipo",
+    response_model=CompanyTeamMemberResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def invite_company_team_member(
+    payload: CompanyTeamInviteRequest,
+    current_user: User = Depends(require_role(UserRole.COMPANY)),
+    session: AsyncSession = Depends(get_session),
+) -> CompanyTeamMemberResponse:
+    """Agrega o invita un integrante al equipo de reclutamiento de la empresa."""
+    email = str(payload.email).lower().strip()
+    if email == current_user.email.lower().strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El correo pertenece al propietario de la cuenta",
+        )
+
+    existing_res = await session.execute(
+        select(CompanyTeamMemberModel).where(
+            CompanyTeamMemberModel.empresa_id == current_user.id,
+            CompanyTeamMemberModel.email == email,
+        )
+    )
+    if existing_res.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Este miembro ya pertenece o fue invitado al equipo",
+        )
+
+    member = CompanyTeamMemberModel(
+        empresa_id=current_user.id,
+        email=email,
+        role=payload.role.strip(),
+        status="invitado",
+    )
+    session.add(member)
+    await session.commit()
+    await session.refresh(member)
+    return CompanyTeamMemberResponse(
+        id=member.id,
+        email=member.email,
+        role=member.role,
+        status=member.status,
+        created_at=member.created_at,
+    )
+
+
+@router.delete("/empresa/equipo/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_company_team_member(
+    member_id: UUID,
+    current_user: User = Depends(require_role(UserRole.COMPANY)),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    """Elimina un integrante o invitación del equipo de la empresa."""
+    member = await session.get(CompanyTeamMemberModel, member_id)
+    if member is None or member.empresa_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Miembro del equipo no encontrado",
+        )
+    await session.delete(member)
+    await session.commit()
 
 
 @router.post("/login", response_model=TokenResponse)

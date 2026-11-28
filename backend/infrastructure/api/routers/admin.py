@@ -19,9 +19,11 @@ from infrastructure.adapters.persistence.admin_metrics_repository import (
     SqlAlchemyAdminMetricasRepository,
 )
 from infrastructure.adapters.persistence.database import get_session
+from infrastructure.adapters.persistence.models import UserModel
 from infrastructure.adapters.persistence.vacante_repository import (
     SqlAlchemyVacanteRepository,
 )
+from infrastructure.api.company_helpers import fetch_company_names_by_id, resolve_company_name
 from infrastructure.api.dependencies import require_role
 from infrastructure.api.schemas.vacantes import VacanteResponse
 from infrastructure.api.routers.vacantes import _to_response
@@ -87,7 +89,17 @@ async def listar_vacantes_para_moderacion(
 ) -> list[VacanteResponse]:
     repo = SqlAlchemyVacanteRepository(session)
     vacantes = await repo.list_for_moderation(estado, offset, limit)
-    return [_to_response(vacante, lang=request.headers.get("accept-language")) for vacante in vacantes]
+    company_names = await fetch_company_names_by_id(
+        session, [vacante.empresa_id for vacante in vacantes]
+    )
+    return [
+        _to_response(
+            vacante,
+            lang=request.headers.get("accept-language"),
+            empresa_nombre=company_names.get(vacante.empresa_id),
+        )
+        for vacante in vacantes
+    ]
 
 
 class ModerarVacanteRequest(BaseModel):
@@ -110,5 +122,10 @@ async def moderar_vacante(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+    empresa_user = await session.get(UserModel, vacante.empresa_id)
     await RedisCacheService.get_instance().invalidate_vacantes_cache()
-    return _to_response(vacante, lang=http_request.headers.get("accept-language"))
+    return _to_response(
+        vacante,
+        lang=http_request.headers.get("accept-language"),
+        empresa_nombre=resolve_company_name(empresa_user),
+    )

@@ -60,6 +60,7 @@ class SqlAlchemyNotificacionRepository(NotificacionRepositoryPort):
                 usuario_id=notificacion.usuario_id,
                 tipo=notificacion.tipo,
                 mensaje=notificacion.mensaje,
+                extra_data=notificacion.metadata,
                 leido=notificacion.leido,
                 creado_en=notificacion.creado_en
             )
@@ -88,7 +89,8 @@ class SqlAlchemyNotificacionRepository(NotificacionRepositoryPort):
                 tipo=m.tipo,
                 mensaje=m.mensaje,
                 leido=m.leido,
-                creado_en=m.creado_en
+                creado_en=m.creado_en,
+                metadata=getattr(m, "extra_data", None),
             )
             for m in models
         ]
@@ -105,5 +107,6 @@ class SqlAlchemyNotificacionRepository(NotificacionRepositoryPort):
             tipo=model.tipo,
             mensaje=model.mensaje,
             leido=model.leido,
-            creado_en=model.creado_en
+            creado_en=model.creado_en,
+            metadata=getattr(model, "extra_data", None),
         )

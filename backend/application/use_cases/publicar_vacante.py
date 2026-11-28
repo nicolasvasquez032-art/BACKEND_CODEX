@@ -66,7 +66,11 @@ class PublicarVacanteUseCase:
                 notificacion = Notificacion(
                     usuario_id=match.usuario_id,
                     tipo="NUEVA_VACANTE",
-                    mensaje=f"¡Nueva vacante para ti! {vacante.titulo} hace match con tu perfil."
+                    mensaje=f"¡Nueva vacante para ti! {vacante.titulo} hace match con tu perfil.",
+                    metadata={
+                        "vacante_id": str(vacante.id),
+                        "empresa_id": str(vacante.empresa_id),
+                    },
                 )
                 await self._notificacion_repo.save_notificacion(notificacion)
                 

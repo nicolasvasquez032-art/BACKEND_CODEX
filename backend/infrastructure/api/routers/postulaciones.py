@@ -44,6 +44,7 @@ from infrastructure.adapters.persistence.postulacion_repository import (
 )
 from infrastructure.adapters.persistence.user_repository import SqlAlchemyUserRepository
 from infrastructure.adapters.persistence.vacante_repository import SqlAlchemyVacanteRepository
+from infrastructure.api.company_helpers import resolve_company_name
 from infrastructure.api.dependencies import get_current_user, require_role
 from infrastructure.api.websockets_manager import manager
 from infrastructure.api.schemas.postulaciones import (
@@ -67,6 +68,64 @@ def _to_response(p) -> PostulacionResponse:
         fecha=p.fecha,
         score_match=score,
     )
+
+
+def _compute_embedding_score(
+    emb_c: object,
+    emb_v: object,
+    *,
+    min_score: float,
+) -> float | None:
+    if emb_c is None or emb_v is None:
+        return None
+    try:
+        vec_c = list(emb_c)  # type: ignore[arg-type]
+        vec_v = list(emb_v)  # type: ignore[arg-type]
+        dot = sum(x * y for x, y in zip(vec_c, vec_v))
+        norm_c = math.sqrt(sum(x * x for x in vec_c))
+        norm_v = math.sqrt(sum(y * y for y in vec_v))
+        if norm_c > 0 and norm_v > 0:
+            sim = dot / (norm_c * norm_v)
+            return round(max(min_score, min(99.0, (sim + 0.2) * 70.0)), 1)
+    except Exception:
+        return None
+    return None
+
+
+def _compute_keyword_score(
+    profile: object,
+    vacante_model: object,
+    *,
+    min_match_score: float,
+    require_cv: bool = False,
+) -> float | None:
+    if require_cv:
+        cand_has_cv = bool(
+            (getattr(profile, "cv_file_url", None) and str(getattr(profile, "cv_file_url")).strip())
+            or (getattr(profile, "cv_text", None) and str(getattr(profile, "cv_text")).strip())
+        )
+        if not cand_has_cv:
+            return None
+
+    cand_skills = {s.lower().strip() for s in (getattr(profile, "skills", None) or []) if s.strip()}
+    vac_reqs = {
+        r.lower().strip() for r in (getattr(vacante_model, "requisitos", None) or []) if r.strip()
+    }
+    title_desc = (
+        f"{getattr(vacante_model, 'titulo', '')} {getattr(vacante_model, 'descripcion', '')}"
+    ).lower()
+    matches = {s for s in cand_skills if s in vac_reqs or s in title_desc}
+
+    if require_cv:
+        if matches:
+            return round(min(98.0, max(min_match_score, min_match_score + 8.0 * len(matches))), 1)
+        return 50.0
+
+    if vac_reqs:
+        if matches:
+            return round(min(98.0, max(min_match_score, min_match_score + 8.0 * len(matches))), 1)
+        return 42.0 if cand_skills else 40.0
+    return 75.0
 
 
 @router.post("", response_model=PostulacionResponse, status_code=status.HTTP_201_CREATED)
@@ -107,34 +166,19 @@ async def postularse(
         )
 
     # 🛡️ REGLA DE NEGOCIO: Afinidad mínima de IA del 50% (no se puede postular si es <= 49%)
-    calculated_score = None
-    if getattr(profile, "embedding", None) is not None and vacante_model.embedding is not None:
-        try:
-            emb_c = list(profile.embedding)
-            emb_v = list(vacante_model.embedding)
-            dot = sum(x * y for x, y in zip(emb_c, emb_v))
-            norm_c = math.sqrt(sum(x * x for x in emb_c))
-            norm_v = math.sqrt(sum(y * y for y in emb_v))
-            if norm_c > 0 and norm_v > 0:
-                sim = dot / (norm_c * norm_v)
-                calculated_score = round(max(30.0, min(99.0, (sim + 0.2) * 70.0)), 1)
-        except Exception:
-            pass
+    calculated_score = _compute_embedding_score(
+        getattr(profile, "embedding", None),
+        vacante_model.embedding,
+        min_score=30.0,
+    )
 
     if calculated_score is None:
-        cand_skills = {s.lower().strip() for s in (profile.skills or []) if s.strip()}
-        vac_reqs = {r.lower().strip() for r in (vacante_model.requisitos or []) if r.strip()}
-        title_desc = f"{vacante_model.titulo} {vacante_model.descripcion}".lower()
-        matches = {s for s in cand_skills if s in vac_reqs or s in title_desc}
-        if vac_reqs:
-            if matches:
-                calculated_score = round(min(98.0, max(50.0, 50.0 + 8.0 * len(matches))), 1)
-            elif cand_skills:
-                calculated_score = 42.0
-            else:
-                calculated_score = 40.0
-        else:
-            calculated_score = 75.0
+        calculated_score = _compute_keyword_score(
+            profile,
+            vacante_model,
+            min_match_score=50.0,
+            require_cv=False,
+        )
 
     if calculated_score is not None and calculated_score <= 49.0:
         raise HTTPException(
@@ -164,7 +208,15 @@ async def postularse(
             notif = NotificacionModel(
                 usuario_id=vacante_model.empresa_id,
                 tipo="postulacion",
-                mensaje=f"Nuevo candidato postulado: {profile.full_name} se ha postulado a '{vacante_model.titulo}'. [CANDIDATO_ID:{profile.id}] [VACANTE_ID:{vacante_model.id}]",
+                mensaje=(
+                    f"Nuevo candidato postulado: {profile.full_name} se ha postulado a "
+                    f"'{vacante_model.titulo}'."
+                ),
+                extra_data={
+                    "candidato_id": str(profile.id),
+                    "vacante_id": str(vacante_model.id),
+                    "postulacion_id": str(postulacion.id),
+                },
                 leido=False,
             )
             session.add(notif)
@@ -195,6 +247,8 @@ async def postularse(
         ) from exc
 
     resp = _to_response(postulacion)
+    if resp.score_match is None and calculated_score is not None:
+        resp.score_match = calculated_score
     vacante_model = await session.get(VacanteModel, postulacion.vacante_id)
     if vacante_model:
         resp.vacante_titulo = vacante_model.titulo
@@ -206,7 +260,7 @@ async def postularse(
         resp.vacante_requisitos = vacante_model.requisitos
         empresa_user = await session.get(UserModel, vacante_model.empresa_id)
         if empresa_user:
-            resp.empresa_nombre = empresa_user.email.split("@")[0].capitalize()
+            resp.empresa_nombre = resolve_company_name(empresa_user)
     return resp
 
 
@@ -281,7 +335,7 @@ async def listar_postulaciones_candidato(
             resp.vacante_requisitos = vacante_model.requisitos
             empresa_user = empresas_dict.get(vacante_model.empresa_id)
             if empresa_user:
-                resp.empresa_nombre = empresa_user.email.split("@")[0].capitalize()
+                resp.empresa_nombre = resolve_company_name(empresa_user)
         responses.append(resp)
 
     return responses
@@ -346,41 +400,24 @@ async def listar_postulaciones_vacante(
                 resp.candidato_email = cand_user.email
             resp.candidato_cv_url = cand_prof.cv_file_url
             resp.candidato_cv_text = cand_prof.cv_text
+            resp.candidato_about_me = cand_prof.about_me
 
             # Calcular score_match dinámico si no está persistido
             if resp.score_match is None and vacante_model:
-                calculated_score = None
-                # 1. Similitud semántica si ambos tienen embeddings
-                if cand_prof.embedding is not None and vacante_model.embedding is not None:
-                    try:
-                        emb_c = list(cand_prof.embedding)
-                        emb_v = list(vacante_model.embedding)
-                        dot = sum(x * y for x, y in zip(emb_c, emb_v))
-                        norm_c = math.sqrt(sum(x * x for x in emb_c))
-                        norm_v = math.sqrt(sum(y * y for y in emb_v))
-                        if norm_c > 0 and norm_v > 0:
-                            sim = dot / (norm_c * norm_v)
-                            calculated_score = round(max(50.0, min(99.0, (sim + 0.2) * 70.0)), 1)
-                    except Exception:
-                        pass
+                calculated_score = _compute_embedding_score(
+                    cand_prof.embedding,
+                    vacante_model.embedding,
+                    min_score=50.0,
+                )
 
                 # 2. Afinidad por habilidades y requisitos
                 if calculated_score is None:
-                    cand_has_cv = bool(
-                        (cand_prof.cv_file_url and str(cand_prof.cv_file_url).strip())
-                        or (cand_prof.cv_text and str(cand_prof.cv_text).strip())
+                    calculated_score = _compute_keyword_score(
+                        cand_prof,
+                        vacante_model,
+                        min_match_score=65.0,
+                        require_cv=True,
                     )
-                    if cand_has_cv:
-                        cand_skills = {s.lower().strip() for s in (cand_prof.skills or []) if s.strip()}
-                        vac_reqs = {r.lower().strip() for r in (vacante_model.requisitos or []) if r.strip()}
-                        title_desc = f"{vacante_model.titulo} {vacante_model.descripcion}".lower()
-                        matches = {s for s in cand_skills if s in vac_reqs or s in title_desc}
-                        if matches:
-                            calculated_score = round(min(98.0, max(65.0, 65.0 + 8.0 * len(matches))), 1)
-                        else:
-                            calculated_score = 50.0
-                    else:
-                        calculated_score = None
 
                 resp.score_match = calculated_score
 
@@ -566,6 +603,12 @@ async def iniciar_entrevista_postulacion(
                 usuario_id=cand_user_id,
                 tipo="entrevista",
                 mensaje=f"La empresa te ha convocado a una entrevista para: {vacante.titulo}",
+                extra_data={
+                    "room_id": str(chat_room_id),
+                    "vacante_id": str(vacante.id),
+                    "postulacion_id": str(postulacion_id),
+                    "meeting_url": meeting_url,
+                },
                 leido=False,
             )
             session.add(notif)
